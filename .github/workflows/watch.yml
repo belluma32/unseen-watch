@@ -1,0 +1,35 @@
+name: UNSEEN watcher
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"     # every 15 min (GitHub may start scheduled runs a few minutes late)
+  workflow_dispatch:           # "Run workflow" button for manual checks
+
+permissions:
+  contents: write              # to commit the watcher's state back to the repo
+
+concurrency:
+  group: unseen-watcher
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check watched wallets (read-only)
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          PYTHONIOENCODING: utf-8
+        run: python3 unseen_watch.py --once --no-popup
+
+      - name: Save state
+        run: |
+          git config user.name "unseen-watcher"
+          git config user.email "unseen-watcher@users.noreply.github.com"
+          git add unseen_watch_state.json unseen_watchlist.json
+          [ -f unseen_watch_alerts.csv ] && git add unseen_watch_alerts.csv
+          git diff --cached --quiet || git commit -q -m "watcher state $(date -u +%FT%TZ)"
+          git pull -q --rebase && git push -q
