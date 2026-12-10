@@ -1,35 +1,56 @@
 name: UNSEEN watcher
 
+# One run checks every 15 minutes for ~5h45m, then starts the next run itself
+# (workflow_dispatch started with GITHUB_TOKEN is allowed to trigger a new run).
+# The hourly schedule is only a backup: it restarts the chain if it ever breaks,
+# and exits at once when a loop is already running.
+
 on:
+  workflow_dispatch:
   schedule:
-    - cron: "*/15 * * * *"     # every 15 min (GitHub may start scheduled runs a few minutes late)
-  workflow_dispatch:           # "Run workflow" button for manual checks
+    - cron: "23 * * * *"
 
 permissions:
-  contents: write              # to commit the watcher's state back to the repo
-
-concurrency:
-  group: unseen-watcher
-  cancel-in-progress: false
+  contents: write   # commit the watcher's state back to the repo
+  actions: write    # start the next run of this workflow
 
 jobs:
-  check:
+  watch:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 355
+    env:
+      NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+      GH_TOKEN: ${{ github.token }}
+      PYTHONIOENCODING: utf-8
     steps:
+      - name: Skip if a loop is already running
+        id: guard
+        run: |
+          n=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow watch.yml --status in_progress --json databaseId \
+               --jq "[.[] | select(.databaseId != $GITHUB_RUN_ID)] | length")
+          echo "others=$n" >> "$GITHUB_OUTPUT"
+          [ "$n" = "0" ] || echo "Another loop is running; this backup run exits."
+
       - uses: actions/checkout@v4
+        if: steps.guard.outputs.others == '0'
 
-      - name: Check watched wallets (read-only)
-        env:
-          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
-          PYTHONIOENCODING: utf-8
-        run: python3 unseen_watch.py --once --no-popup
-
-      - name: Save state
+      - name: Check every 15 minutes (read-only)
+        if: steps.guard.outputs.others == '0'
         run: |
           git config user.name "unseen-watcher"
           git config user.email "unseen-watcher@users.noreply.github.com"
-          git add unseen_watch_state.json unseen_watchlist.json
-          [ -f unseen_watch_alerts.csv ] && git add unseen_watch_alerts.csv
-          git diff --cached --quiet || git commit -q -m "watcher state $(date -u +%FT%TZ)"
-          git pull -q --rebase && git push -q
+          end=$(( $(date +%s) + 345*60 ))
+          while :; do
+            python3 unseen_watch.py --once --no-popup || true
+            git add unseen_watch_state.json unseen_watchlist.json
+            [ -f unseen_watch_alerts.csv ] && git add unseen_watch_alerts.csv
+            git diff --cached --quiet || git commit -q -m "watcher state $(date -u +%FT%TZ)"
+            git pull -q --rebase && git push -q || echo "push failed, will retry next cycle"
+            next=$(( ($(date +%s) / 900 + 1) * 900 ))
+            [ "$next" -ge "$end" ] && break
+            sleep $(( next - $(date +%s) ))
+          done
+
+      - name: Start the next loop
+        if: always() && steps.guard.outputs.others == '0'
+        run: gh workflow run watch.yml --repo "$GITHUB_REPOSITORY" --ref main

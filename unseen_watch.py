@@ -188,6 +188,14 @@ def check(args):
         ntfy(args.ntfy_topic, title, "\n".join(lines) + f"\n{summary}\nCluster now {pct:.2f}% (${total / 1e18 * px:,.0f})",
              priority="urgent" if special or pct - (prev or pct) < -0.5 else "high")
 
+    # once a day (first check after 08:00 UTC): a quiet "still running" push, so silence never hides a dead watcher
+    utc = datetime.utcnow()
+    if utc.hour >= 8 and state.get("heartbeat") != utc.strftime("%Y-%m-%d"):
+        ntfy(args.ntfy_topic, "UNSEEN watcher: daily check-in",
+             f"Running. {len(wl)} wallets watched, {holders} holding {pct:.2f}% (${total / 1e18 * px:,.0f}).\n"
+             f"Last check {now}. No push for a day = the watcher stopped.", priority="low", tags="heartbeat")
+        state["heartbeat"] = utc.strftime("%Y-%m-%d")
+
     save(WATCHLIST, wl)
     state.update({"last_block": head, "total_pct": pct, "checked_at": now})
     save(STATE, state)
