@@ -33,6 +33,8 @@ TOKEN = "0x6d1523348ad84210ee51d08676618ff5dd2b2819"
 POOL_MANAGER = "0xe2e105d3f7209a9da11f83ccf3e7398a753823f1"
 ROTATION_ROUTER = "0x7ea47a73f3c51c4b9d4230d2d4ecb3ed272a6227"
 T_TRANSFER = m.topic("Transfer(address,address,uint256)")
+T_SWAP = m.topic("Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24)")              # Uniswap v4 PoolManager
+T_MODIFY_LIQ = m.topic("ModifyLiquidity(bytes32,address,int24,int24,int256,bytes32)")
 S_BALANCE = m.sel("balanceOf(address)")
 S_SUPPLY = m.sel("totalSupply()")
 
@@ -123,17 +125,27 @@ def check(args):
     if frm <= head:
         logs = get_logs(sorted(wl), frm, head)
         txs = sorted({l["transactionHash"] for l in logs})
-        info = dict(zip(txs, m.rpc_batch([("eth_getTransactionByHash", [h]) for h in txs]))) if txs else {}
+        rcpts = dict(zip(txs, m.rpc_batch([("eth_getTransactionReceipt", [h]) for h in txs]))) if txs else {}
+        def pool_events(h):
+            ev = {lg["topics"][0] for lg in (rcpts.get(h) or {}).get("logs", [])
+                  if lg["address"].lower() == POOL_MANAGER and lg["topics"]}
+            return T_MODIFY_LIQ in ev, T_SWAP in ev
+        code_cache = {}
+        def is_wallet(a):
+            if a not in code_cache:
+                c = m.rpc("eth_getCode", [a, "latest"]) or "0x"
+                code_cache[a] = c == "0x" or c.lower().startswith("0xef0100")
+            return code_cache[a]
         for l in logs:
             src = "0x" + l["topics"][1][-40:]; dst = "0x" + l["topics"][2][-40:]
-            amt = m.word_int(l["data"]); tx = info.get(l["transactionHash"]) or {}
+            amt = m.word_int(l["data"])
+            lp, swap = pool_events(l["transactionHash"])
             if dst in wl: kind = "MOVE to watched wallet"
-            elif dst == POOL_MANAGER or (tx.get("to") or "").lower() == ROTATION_ROUTER: kind = "SELL"
-            else:
-                code = m.rpc("eth_getCode", [dst, "latest"])
-                if code in ("0x", None) or code.lower().startswith("0xef0100"):
-                    kind = "MOVE to new wallet"; new_wallets[dst] = f"received from {src[:10]} at block {int(l['blockNumber'], 16)}"
-                else: kind = "SELL (via contract)"
+            elif lp and not swap: kind = "LP ADD"                     # tokens deposited as pool liquidity
+            elif swap or dst == POOL_MANAGER or dst == ROTATION_ROUTER: kind = "SELL"
+            elif is_wallet(dst):
+                kind = "MOVE to new wallet"; new_wallets[dst] = f"received from {src[:10]} at block {int(l['blockNumber'], 16)}"
+            else: kind = "TO CONTRACT (bridge/CEX/other pool?)"
             alerts.append({"time": now, "block": int(l["blockNumber"], 16), "kind": kind, "from": src, "to": dst,
                            "pct_supply": round(amt / supply * 100, 4), "usd": round(amt / 1e18 * px, 2),
                            "tx": l["transactionHash"], "why_watched": wl.get(src, "")})
@@ -157,17 +169,24 @@ def check(args):
             w = csv.DictWriter(f, fieldnames=list(alerts[0].keys()))
             if new_file: w.writeheader()
             w.writerows(alerts)
-        sold = sum(a["pct_supply"] for a in alerts if a["kind"].startswith("SELL"))
-        moved = sum(a["pct_supply"] for a in alerts if a["kind"].startswith("MOVE"))
+        by_kind = defaultdict(lambda: [0.0, 0.0, 0])
+        by_wallet = defaultdict(lambda: [0.0, 0.0, 0, set()])
         for a in alerts:
             print(f"   ALERT {a['kind']:<24} {a['from']} -> {a['to']}  {a['pct_supply']:.3f}% (${a['usd']:,.0f})  tx {a['tx']}", flush=True)
-        msg = (f"{len(alerts)} outflow(s) from watched wallets\nsold {sold:.3f}% of supply, moved {moved:.3f}%\n"
-               f"cluster now holds {pct:.3f}%\nsee unseen_watch_alerts.csv")
+            k = by_kind[a["kind"].split(" (")[0]]; k[0] += a["pct_supply"]; k[1] += a["usd"]; k[2] += 1
+            w = by_wallet[a["from"]]; w[0] += a["pct_supply"]; w[1] += a["usd"]; w[2] += 1; w[3].add(a["kind"].split(" (")[0])
+        summary = " | ".join(f"{k}: {v[0]:.2f}% ${v[1]:,.0f} ({v[2]}x)" for k, v in sorted(by_kind.items(), key=lambda x: -x[1][0]))
+        print(f"   SUMMARY {summary}", flush=True)
+        msg = f"{len(alerts)} outflow(s) from watched wallets\n{summary}\ncluster now holds {pct:.3f}%\nsee unseen_watch_alerts.csv"
         if not args.no_popup: popup(msg)
-        top = sorted(alerts, key=lambda a: -a["pct_supply"])[:6]
-        lines = [f"{a['kind']}: {a['from'][:8]}… {a['pct_supply']:.3f}% (${a['usd']:,.0f})" for a in top]
-        ntfy(args.ntfy_topic, f"UNSEEN: {len(alerts)} outflow(s), sold {sold:.2f}% / moved {moved:.2f}%",
-             "\n".join(lines) + f"\nCluster now {pct:.2f}% (${total / 1e18 * px:,.0f})")
+        top = sorted(by_wallet.items(), key=lambda x: -x[1][0])[:8]
+        lines = [f"{a[:8]}…: {'/'.join(sorted(v[3]))} {v[0]:.3f}% ${v[1]:,.0f} ({v[2]}x)" for a, v in top]
+        if len(by_wallet) > 8: lines.append(f"+{len(by_wallet) - 8} more wallets")
+        special = [k for k in by_kind if not k.startswith("SELL")]
+        title = (f"UNSEEN !! {', '.join(special)} + " if special else "UNSEEN: ") + \
+                f"{len(by_wallet)} wallets, {sum(v[0] for v in by_kind.values()):.2f}% out"
+        ntfy(args.ntfy_topic, title, "\n".join(lines) + f"\n{summary}\nCluster now {pct:.2f}% (${total / 1e18 * px:,.0f})",
+             priority="urgent" if special or pct - (prev or pct) < -0.5 else "high")
 
     save(WATCHLIST, wl)
     state.update({"last_block": head, "total_pct": pct, "checked_at": now})
